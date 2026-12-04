@@ -1,0 +1,69 @@
+name: Development build
+
+on:
+  workflow_run:
+    workflows: [Hassfest]
+    types: [completed]
+    branches: [dev, 'codex/**']
+
+permissions: {}
+
+concurrency:
+  group: aruba-monitor-development
+  queue: max
+
+jobs:
+  development:
+    # The publishing workflow runs from the default branch. Consume only the
+    # exact commit of a validated push in this repository, without artifacts.
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/hassfest.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Package validated runtime files
+        id: build
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          BUILD_NUMBER: ${{ github.event.workflow_run.run_number }}
+        shell: bash
+        run: |
+          python -m scripts.prepare_development "$SOURCE_SHA" "$SOURCE_RUN" "$BUILD_NUMBER" \
+            "$RUNNER_TEMP/aruba_monitor.zip" >> "$GITHUB_OUTPUT"
+      - name: Publish development prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+          RELEASE_SHA: ${{ steps.build.outputs.sha }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git push origin "$RELEASE_SHA:refs/tags/$RELEASE_TAG"
+          if prerelease=$(gh release view "$RELEASE_TAG" --json isPrerelease --jq '.isPrerelease' 2>/dev/null); then
+            if [[ "$prerelease" != true ]]; then
+              echo 'The development tag is already associated with a stable release.' >&2
+              exit 1
+            fi
+            if [[ -z "$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.name == "aruba_monitor.zip") | .name')" ]]; then
+              gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/aruba_monitor.zip"
+            fi
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --prerelease --latest=false \
+              --notes "Aruba Monitor development build from commit $SOURCE_SHA." "$RUNNER_TEMP/aruba_monitor.zip"
+          fi

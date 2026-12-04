@@ -2,12 +2,10 @@ name: Release
 
 on:
   workflow_dispatch:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
-permissions:
-  contents: write
+permissions: {}
 
 # Queue releases instead of replacing a pending release with a newer one.
 concurrency:
@@ -16,10 +14,56 @@ concurrency:
   queue: max
 
 jobs:
+  plan:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.created && !github.event.deleted && !github.event.forced)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      releases: ${{ steps.events.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        if: github.event_name == 'push'
+        with:
+          python-version: '3.14'
+      - name: Identify merged PRs in the push
+        id: events
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'releases=[{"pr":"","sha":""}]' >> "$GITHUB_OUTPUT"
+          else
+            releases=$(python -m scripts.plan_release "$GH_REPO" "$PUSH_BEFORE" "$PUSH_AFTER")
+            printf 'releases=%s\n' "$releases" >> "$GITHUB_OUTPUT"
+          fi
+
   release:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    needs: plan
+    if: needs.plan.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        event: ${{ fromJSON(needs.plan.outputs.releases) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       # Always execute trusted main, including manual runs selecting another ref.
       - uses: actions/checkout@v7
@@ -36,8 +80,8 @@ jobs:
       - name: Prepare, validate and publish release refs
         id: release
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_NUMBER: ${{ matrix.event.pr }}
+          MERGE_SHA: ${{ matrix.event.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -83,7 +127,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
           PUBLISH_LATEST: ${{ steps.release.outputs.publish_latest }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ matrix.event.pr }}
         run: |
           set -euo pipefail
           git archive --format=zip --prefix=aruba_monitor/ \

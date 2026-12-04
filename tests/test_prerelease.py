@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from awesomeversion import AwesomeVersion
 
+from scripts import prepare_development as development
 from scripts import prepare_prerelease as preview
 
 
@@ -91,6 +92,31 @@ def test_rerun_is_reproducible_and_new_run_or_commit_has_another_version(reposit
     assert preview.package(repository, head, 3, 124, second_zip)["version"] != first["version"]
     new_head = head_change(repository, content="// changed again\n")
     assert preview.package(repository, new_head, 3, 123, second_zip)["version"] != first["version"]
+
+
+def test_development_build_is_versioned_and_reruns_reuse_the_tag(repository, tmp_path):
+    head = head_change(repository, path="__init__.py", content="raise RuntimeError('must never execute')\n")
+    archive_path = tmp_path / "aruba_monitor.zip"
+    first = development.package(repository, head, 123, 45, archive_path)
+    assert first["tag"] == "v0.2.2-dev.45"
+    original_zip = archive_path.read_bytes()
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.namelist() == ["aruba_monitor/__init__.py", "aruba_monitor/manifest.json"]
+        assert archive.read("aruba_monitor/__init__.py").startswith(b"raise RuntimeError")
+        assert json.loads(archive.read("aruba_monitor/manifest.json"))["version"] == "0.2.2-dev.45"
+    assert (
+        preview.git(repository, "show", f"{first['sha']}:.github/workflows/release.yml")
+        == b"# trusted workflow\n"
+    )
+
+    preview.git(repository, "tag", first["tag"], first["sha"])
+    preview.git(repository, "commit", "--allow-empty", "-m", "Advance trusted main")
+    assert development.package(repository, head, 123, 45, archive_path) == first
+    assert archive_path.read_bytes() == original_zip
+    assert development.package(repository, head, 124, 46, archive_path)["tag"] == "v0.2.2-dev.46"
+    with pytest.raises(ValueError, match="does not match this build"):
+        development.package(repository, head, 124, 45, archive_path)
+    assert preview.text_git(repository, "rev-parse", first["tag"]) == first["sha"]
 
 
 @pytest.mark.parametrize(

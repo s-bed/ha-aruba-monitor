@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.plan_release import plan
 from scripts.prepare_release import MANIFEST, git, prepare, push, version_tuple
 
 
@@ -40,6 +41,65 @@ def remote(root: Path) -> Path:
     git(root, "remote", "add", "origin", str(target))
     git(root, "push", "origin", "main")
     return target
+
+
+def test_push_plan_uses_exact_main_merge_records(repository, tmp_path, monkeypatch):
+    before = git(repository, "rev-parse", "HEAD")
+    git(repository, "checkout", "-b", "feature")
+    side = merge(repository, "Feature branch commit")
+    git(repository, "checkout", "main")
+    git(repository, "merge", "--no-ff", "feature", "-m", "Merge a PR")
+    merged = git(repository, "rev-parse", "HEAD")
+    rebased = merge(repository, "Earlier commit from a rebased PR")
+    rebase_tip = merge(repository, "Last commit from a rebased PR")
+    squashed = merge(repository, "Squashed PR")
+    direct = merge(repository, "Direct push")
+    merge(repository, "Later push outside the event range")
+
+    def pull(number, sha, *, branch="main", owner="owner/repo", merged_at="2026-12-04T22:00:00Z"):
+        return {
+            "number": number,
+            "merge_commit_sha": sha,
+            "merged_at": merged_at,
+            "base": {"ref": branch, "repo": {"full_name": owner}},
+        }
+
+    matches = {
+        side: [[pull(1, side)]],
+        merged: [[pull(2, merged, owner="Owner/Repo")]],
+        rebased: [[pull(3, rebase_tip)]],
+        rebase_tip: [[pull(3, rebase_tip)]],
+        squashed: [[pull(4, squashed, branch="dev")], [pull(5, squashed)]],
+        direct: [[pull(6, direct, merged_at=None), pull(7, direct, owner="other/repo")]],
+    }
+    responses = tmp_path / "pulls.json"
+    responses.write_text(json.dumps(matches))
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    gh = fake_bin / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "assert sys.argv[1:4] == ['api', '--paginate', '--slurp']\n"
+        "parts = sys.argv[4].split('/')\n"
+        "assert parts[:4] == ['repos', 'owner', 'repo', 'commits']\n"
+        "assert parts[5] == 'pulls?per_page=100'\n"
+        "responses = json.loads(Path(os.environ['GH_RESPONSES']).read_text())\n"
+        "print(json.dumps(responses[parts[4]]))\n"
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("GH_RESPONSES", str(responses))
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    assert plan(repository, "owner/repo", before, direct) == [
+        {"pr": 2, "sha": merged},
+        {"pr": 3, "sha": rebase_tip},
+        {"pr": 5, "sha": squashed},
+    ]
+    assert plan(repository, "owner/repo", squashed, direct) == []
+    with pytest.raises(subprocess.CalledProcessError):
+        plan(repository, "owner/repo", direct, before)
 
 
 def test_bumps_metadata_and_creates_matching_tag(repository):
@@ -327,3 +387,41 @@ def test_workflow_publication_uses_version_title_for_new_and_retried_releases(
     assert "--draft=false" in mutations[-1]
     uploads = [args for args in calls if args[1] == "upload"]
     assert len(uploads) == int(exists and not has_asset)
+
+
+def test_development_workflow_publishes_a_prerelease_without_moving_latest(repository, tmp_path):
+    target = remote(repository)
+    stable = git(target, "rev-parse", "main")
+    git(target, "tag", "latest", stable)
+    sha = merge(repository, "Packaged development build")
+    tag = "v0.2.1-dev.45"
+    workflow = yaml.safe_load(Path(".github/workflows/development.yml").read_text())
+    step = workflow["jobs"]["development"]["steps"][-1]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    gh = fake_bin / "gh"
+    gh.write_text('#!/bin/sh\n[ "$2" != view ] || exit 1\nprintf "%s\\n" "$@" > "$GH_CALLS"\n')
+    gh.chmod(0o755)
+    calls = tmp_path / "gh.txt"
+    subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=repository,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "GH_CALLS": str(calls),
+            "RELEASE_TAG": tag,
+            "RELEASE_SHA": sha,
+            "SOURCE_SHA": sha,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = calls.read_text().splitlines()
+    assert args[:3] == ["release", "create", tag]
+    assert "--prerelease" in args and "--latest=false" in args
+    assert git(target, "rev-parse", tag) == sha
+    assert git(target, "rev-parse", "latest") == stable
+    assert git(target, "rev-parse", "main") == stable

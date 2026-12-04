@@ -67,7 +67,19 @@ def package(root: Path, head: str, pr: int, run_id: int, output: Path) -> dict[s
         raise ValueError("Trusted main must have a stable integration version")
     major, minor, patch = (int(part) for part in match.groups())
     version = f"{major}.{minor}.{patch + 1}-dev.{pr}.{run_id}.g{head[:12]}"
+    commit = package_snapshot(
+        root,
+        head,
+        base,
+        version,
+        f"Preview PR #{pr}\n\nAruba-Preview-Head: {head}\nAruba-Preview-Version: {version}",
+        output,
+    )
+    return {"version": version, "sha": commit, "head": head, "tag": f"pr-{pr}"}
 
+
+def package_snapshot(root: Path, head: str, base: str, version: str, message: str, output: Path) -> str:
+    """Put the validated runtime blobs in a ZIP and a commit based on trusted main."""
     files = {}
     records = git(root, "ls-tree", "-rz", head, "--", COMPONENT).split(b"\0")
     for record in filter(None, records):
@@ -117,7 +129,7 @@ def package(root: Path, head: str, pr: int, run_id: int, output: Path) -> dict[s
             "-p",
             base,
             "-m",
-            f"Preview PR #{pr}\n\nAruba-Preview-Head: {head}\nAruba-Preview-Version: {version}",
+            message,
             env={**env, **author},
         )
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -126,7 +138,7 @@ def package(root: Path, head: str, pr: int, run_id: int, output: Path) -> dict[s
             info.external_attr = 0o100644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, content)
-    return {"version": version, "sha": commit, "head": head, "tag": f"pr-{pr}"}
+    return commit
 
 
 class GitHub:
