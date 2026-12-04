@@ -23,7 +23,7 @@ class Metric:
     platform: str
     name: str
     value: Any
-    device: DeviceInfo
+    device: dict[str, Any]
     available: bool
     unit: str | None = None
     device_class: str | None = None
@@ -37,13 +37,13 @@ def build_metrics(snapshot: dict, site: str) -> dict[str, Metric]:
     status = snapshot["status"]
     available = not status["stale"]
     parent_id = f"aruba_{site}"
-    cluster = DeviceInfo(
-        identifiers={(DOMAIN, parent_id)},
-        name=f"Aruba {site}",
-        manufacturer="HPE Aruba Networking",
-        model="Instant monitor",
-        sw_version=status.get("firmware"),
-    )
+    cluster = {
+        "identifiers": {(DOMAIN, parent_id)},
+        "name": f"Aruba {site}",
+        "manufacturer": "HPE Aruba Networking",
+        "model": "Instant monitor",
+        "sw_version": status.get("firmware"),
+    }
     metrics = {}
 
     def add(
@@ -95,14 +95,14 @@ def build_metrics(snapshot: dict, site: str) -> dict[str, Metric]:
     add("cluster_clients", "Connected clients", snapshot["total_clients"], measurement=True)
     for ap in snapshot["aps"]:
         ap_id = ssid_id(ap["serial"])
-        device = DeviceInfo(
-            identifiers={(DOMAIN, f"{parent_id}_ap_{ap_id}")},
-            name=ap["name"],
-            manufacturer="HPE Aruba Networking",
-            model=ap.get("model") or "Instant AP",
-            serial_number=ap["serial"],
-            via_device=(DOMAIN, parent_id),
-        )
+        device = {
+            "identifiers": {(DOMAIN, f"{parent_id}_ap_{ap_id}")},
+            "name": ap["name"],
+            "manufacturer": "HPE Aruba Networking",
+            "model": ap.get("model") or "Instant AP",
+            "serial_number": ap["serial"],
+            "via_device": (DOMAIN, parent_id),
+        }
         online = available and ap["online"]
         add(
             f"ap_{ap_id}_online",
@@ -133,13 +133,13 @@ def build_metrics(snapshot: dict, site: str) -> dict[str, Metric]:
     for ssid in snapshot["ssids"]:
         sid = ssid["id"]
         online = available and ssid["in_inventory"]
-        device = DeviceInfo(
-            identifiers={(DOMAIN, f"{parent_id}_ssid_{sid}")},
-            name=ssid["ssid"],
-            manufacturer="HPE Aruba Networking",
-            model="Instant SSID",
-            via_device=(DOMAIN, parent_id),
-        )
+        device = {
+            "identifiers": {(DOMAIN, f"{parent_id}_ssid_{sid}")},
+            "name": ssid["ssid"],
+            "manufacturer": "HPE Aruba Networking",
+            "model": "Instant SSID",
+            "via_device": (DOMAIN, parent_id),
+        }
         add(f"ssid_{sid}_clients", "Clients", ssid["clients"], device, online=online, measurement=True)
         for ap in snapshot["aps"]:
             ap_id = ssid_id(ap["serial"])
@@ -164,12 +164,12 @@ def build_metrics(snapshot: dict, site: str) -> dict[str, Metric]:
         mac = dr.format_mac(client["mac"])
         key = f"client_{ssid_id(mac)}"
         connected = client["last_seen"] == status["last_success"]
-        device = DeviceInfo(
-            identifiers={(DOMAIN, f"{parent_id}_{key}")},
-            connections={(dr.CONNECTION_NETWORK_MAC, mac)},
-            name=client.get("label") or client.get("name") or f"Wi-Fi client {mac}",
-            via_device=(DOMAIN, parent_id),
-        )
+        device = {
+            "identifiers": {(DOMAIN, f"{parent_id}_{key}")},
+            "connections": {(dr.CONNECTION_NETWORK_MAC, mac)},
+            "name": client.get("label") or client.get("name") or f"Wi-Fi client {mac}",
+            "via_device": (DOMAIN, parent_id),
+        }
         add(
             f"{key}_tracker",
             "Presence",
@@ -235,15 +235,15 @@ class ArubaEntity(CoordinatorEntity):
         return self.metric.name
 
     @property
-    def device_info(self):
-        info = dict(self.metric.device)
+    def device_info(self) -> DeviceInfo:
+        info = self.metric.device.copy()
         if parent := info.pop("via_device", None):
             registry = dr.async_get(self.hass or self.coordinator.hass)
             if device := registry.async_get_device_by_identifier(
                 parent, self.coordinator.config_entry.entry_id
             ):
                 info["via_device_id"] = device.id
-        return info
+        return DeviceInfo(**info)
 
     @callback
     def _handle_coordinator_update(self):

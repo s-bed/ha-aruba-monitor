@@ -3,15 +3,17 @@
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from conftest import ap, client, inventory
 from homeassistant.components.sensor import SensorStateClass
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.aruba_monitor import entity as aruba_entity
 from custom_components.aruba_monitor.binary_sensor import ArubaBinarySensor
 from custom_components.aruba_monitor.const import DOMAIN
 from custom_components.aruba_monitor.entity import async_setup_metrics, build_metrics
@@ -39,6 +41,15 @@ def fake_coordinator(metrics):
         async_add_listener=add_listener,
         listeners=listeners,
     )
+
+
+@pytest.fixture
+def strict_device_info(monkeypatch):
+    class StrictDeviceInfo(SimpleNamespace):
+        """Expose keyword fields as attributes without supporting mapping access."""
+
+    monkeypatch.setattr(aruba_entity, "DeviceInfo", StrictDeviceInfo)
+    return StrictDeviceInfo
 
 
 def test_metrics_preserve_unknown_values_and_report_native_units(store):
@@ -205,6 +216,51 @@ def test_entity_properties_use_cached_metrics_and_stable_unique_ids(store):
     assert sensor.native_value == 1
 
 
+async def test_device_info_and_coordinator_update_use_cached_metadata(hass, store, strict_device_info):
+    snapshot = make_snapshot(store)
+    coordinator = fake_coordinator(build_metrics(snapshot, "home"))
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="home")
+    entry.add_to_hass(hass)
+    coordinator.config_entry = entry
+    other_entry = MockConfigEntry(domain="other", unique_id="other")
+    other_entry.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    parent_identifier = (DOMAIN, "aruba_home")
+    registry.async_get_or_create(config_entry_id=other_entry.entry_id, identifiers={parent_identifier})
+    ap_key = f"ap_{ssid_id('SERIAL01')}"
+    identifiers = {(DOMAIN, f"aruba_home_{ap_key}")}
+    device = registry.async_get_or_create(config_entry_id=entry.entry_id, identifiers=identifiers)
+    registry.async_update_device(device.id, name_by_user="My office AP")
+    sensor = ArubaSensor(coordinator, f"{ap_key}_clients")
+    sensor.hass = hass
+    sensor.async_write_ha_state = Mock()
+
+    snapshot["aps"][0].update(name="Renamed AP", model="335(indoor)")
+    coordinator.metrics = build_metrics(snapshot, "home")
+    sensor._handle_coordinator_update()
+    updated = registry.async_get(device.id)
+    assert updated.identifiers == identifiers
+    assert updated.name == "Renamed AP"
+    assert updated.model == "335(indoor)"
+    assert updated.manufacturer == "HPE Aruba Networking"
+    assert updated.serial_number == "SERIAL01"
+    assert updated.name_by_user == "My office AP"
+    assert updated.via_device_id is None
+    assert sensor.unique_id == f"aruba_home_{ap_key}_clients"
+
+    assert not hasattr(sensor.device_info, "via_device_id")
+    parent = registry.async_get_or_create(config_entry_id=entry.entry_id, identifiers={parent_identifier})
+    sensor._handle_coordinator_update()
+    info = sensor.device_info
+    assert isinstance(info, strict_device_info)
+    assert info.identifiers == identifiers
+    assert info.name == "Renamed AP"
+    assert info.via_device_id == registry.async_get(device.id).via_device_id == parent.id
+    assert "via_device" not in vars(info)
+    assert sensor.metric.device["via_device"] == parent_identifier
+    assert "via_device_id" not in sensor.metric.device
+
+
 async def test_obsolete_radios_removed_only_after_validated_inventory_for_this_entry(hass, store):
     snapshot = make_snapshot(store)
     second_radio = {**snapshot["aps"][0]["radios"][0], "index": 1}
@@ -318,9 +374,9 @@ async def test_reappearing_metric_waits_for_old_entity_retirement_and_keeps_regi
     assert registry.async_get(replacement).name == "Preserve this user's name"
 
 
-async def test_retained_ssid_metrics_and_devices_retire_only_after_deletion(hass, store, time_at):
-    from homeassistant.helpers import device_registry as dr
-
+async def test_retained_ssid_metrics_and_devices_retire_only_after_deletion(
+    hass, store, time_at, strict_device_info
+):
     store.ingest([client()], [ap()], inventory(), time_at(0))
     original_metrics = build_metrics(store.snapshot(), "home")
     coordinator = fake_coordinator(original_metrics)
@@ -352,13 +408,29 @@ async def test_retained_ssid_metrics_and_devices_retire_only_after_deletion(hass
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"aruba_home_ssid_{ssid_id('Retired Wi-Fi')}")},
     )
+    linked = devices.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"aruba_home_ssid_{ssid_id('Linked Wi-Fi')}")},
+    )
+    linked_entity = entities.async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        "linked_ssid_diagnostic",
+        config_entry=entry,
+        device_id=linked.id,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
     added = []
 
     def add_entities(new_entities):
         for entity in new_entities:
-            device = devices.async_get_or_create(config_entry_id=entry.entry_id, **entity.metric.device)
+            device_id = None
+            if entity.unique_id.startswith(old_prefix):
+                device_id = devices.async_get_or_create(
+                    config_entry_id=entry.entry_id, identifiers={(DOMAIN, old_prefix)}
+                ).id
             registered = entities.async_get_or_create(
-                "sensor", DOMAIN, entity.unique_id, config_entry=entry, device_id=device.id
+                "sensor", DOMAIN, entity.unique_id, config_entry=entry, device_id=device_id
             )
             entity.entity_id = registered.entity_id
             entity.hass = hass
@@ -394,6 +466,8 @@ async def test_retained_ssid_metrics_and_devices_retire_only_after_deletion(hass
     assert not devices.async_get(old_device.id)
     assert not devices.async_get(orphan.id)
     assert devices.async_get(foreign_device.id)
+    assert devices.async_get(linked.id)
+    assert entities.async_get(linked_entity.entity_id).device_id == linked.id
     assert not any(
         row.unique_id.startswith(old_prefix)
         for row in er.async_entries_for_config_entry(entities, entry.entry_id)
