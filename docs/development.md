@@ -48,7 +48,8 @@ These commands have no controller network-configuration side effects.
 ## Stable releases
 
 Merging a pull request into `main` automatically publishes a release. The
-workflow increments the patch version, updates
+workflow checks pushes to `main` for merge commits recorded by GitHub and
+publishes once per merged PR. It increments the patch version, updates
 `custom_components/aruba_monitor/manifest.json` and `pyproject.toml`, and commits
 the version change to `main`. For example, `0.2.0` becomes `0.2.1`. Routine
 changes do not need a manual version bump.
@@ -78,12 +79,25 @@ update `latest`. Stable releases are serialized; the workflow validates the
 package and runs hassfest before publishing refs. The separate hassfest workflow
 also validates pushes and pull requests.
 
+## Development builds
+
+Pushes to `dev` or `codex/**` publish development prereleases after Hassfest
+passes. The **Development build** workflow packages the exact validated commit
+and attaches `aruba_monitor.zip`. The next patch version and Hassfest run
+number identify the build, for example `v0.2.12-dev.45` for a branch with
+version `0.2.11`. Rerunning the same Hassfest run reuses its development tag.
+
+The publishing job runs trusted `main` code and packages the branch's runtime
+files as Git blobs. Development builds have their own numbered tags and leave
+the stable `latest` tag and per-PR preview tags in place.
+
 ## PR previews
 
 The **PR preview** workflow publishes a prerelease named **PR #N preview**, with
 a rolling `pr-N` tag and an attached `aruba_monitor.zip`, for open pull requests
-targeting `main`. Opening, reopening or adding commits creates or refreshes the
-preview. The release notes identify the exact source commit, and the packaged
+targeting `main`. With a GitHub Actions event policy that allows
+`pull_request_target`, opening, reopening or adding commits creates or refreshes
+the preview. The release notes identify the exact source commit, and the packaged
 manifest has a distinct development version identifying that build. Stable
 releases and `latest` remain unchanged.
 
@@ -98,8 +112,9 @@ archive also includes trusted `main` files outside the integration.
 - A closed PR cleans up its preview, including any preview left after an earlier
   interrupted cleanup. Repeating cleanup is safe.
 
-Merging or closing a PR automatically removes its preview release, attached ZIP
-and `pr-N` tag. Reopening it creates the preview again.
+With that event policy, merging or closing a PR automatically removes its
+preview release, attached ZIP and `pr-N` tag. Reopening it creates the preview
+again.
 
 ### Publishing and cleanup safeguards
 
